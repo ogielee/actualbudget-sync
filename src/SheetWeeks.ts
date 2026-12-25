@@ -73,6 +73,24 @@ export function parseHeaderDate(raw: HeaderCell): Date | null {
 }
 
 /**
+ * True if any data row (row 3 onward) has a non-zero amount in column
+ * `colIdx`. A week column with nothing filled in yet would otherwise sync as
+ * $0 for every category and $0 income.
+ */
+export function weekHasAmounts(
+  rows: ReadonlyArray<ReadonlyArray<HeaderCell>>,
+  colIdx: number,
+): boolean {
+  for (let r = 2; r < rows.length; r++) {
+    const v = rows[r]?.[colIdx]
+    const n =
+      typeof v === "number" ? v : typeof v === "string" ? parseFloat(v) : NaN
+    if (!isNaN(n) && n !== 0) return true
+  }
+  return false
+}
+
+/**
  * Find the week column containing `today` in a tab's header row (row 2), and
  * the columns to sum for its month. Columns 0–1 are Category / Actual ID.
  * Returns undefined when no Monday-dated column covers today (Mon..Mon+6).

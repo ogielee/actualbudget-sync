@@ -4,8 +4,31 @@ import {
   parseHeaderDate,
   selectWeeks,
   toISO,
+  weekHasAmounts,
   type HeaderCell,
 } from "./SheetWeeks.ts"
+
+describe("weekHasAmounts", () => {
+  const rows: HeaderCell[][] = [
+    ["", "", "January 2027"],
+    ["Category", "Actual ID", 46391, 46398],
+    ["Fixed Spending", "", 0, 0], // formula rows read 0 when inputs are blank
+    ["Mortgage", "", "", 725],
+    ["Power", "", null, "12.50"],
+  ]
+
+  it("is false for a column that is blank or all zero", () => {
+    expect(weekHasAmounts(rows, 2)).toBe(false)
+  })
+
+  it("is true once any row has an amount", () => {
+    expect(weekHasAmounts(rows, 3)).toBe(true)
+  })
+
+  it("ignores the header rows", () => {
+    expect(weekHasAmounts(rows.slice(0, 2), 2)).toBe(false)
+  })
+})
 
 const day = (iso: string) => new Date(`${iso}T00:00:00Z`)
 const serial = (iso: string) => day(iso).getTime() / 86400000 + 25569

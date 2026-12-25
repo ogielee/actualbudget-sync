@@ -46,7 +46,9 @@ jobs:
         run: mkdir -p /tmp/actual-data
 
       - name: Run sheet sync
-        run: node dist/sheet-sync.cjs ${{ inputs.dry_run == 'true' && '--dry-run' || '' }}
+        # inputs.dry_run is a real boolean (false on scheduled runs); comparing it
+        # to the string 'true' is never equal, which silently ignored the checkbox.
+        run: node dist/sheet-sync.cjs ${{ inputs.dry_run && '--dry-run' || '' }}
         env:
           ACTUAL_SERVER: ${{ secrets.ACTUAL_SERVER }}
           ACTUAL_PASSWORD: ${{ secrets.ACTUAL_PASSWORD }}

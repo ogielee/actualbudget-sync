@@ -17,7 +17,13 @@ import * as api from "@actual-app/api"
 import { google } from "googleapis"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { candidateTabNames, selectWeeks, toISO } from "./SheetWeeks.ts"
+import {
+  candidateTabNames,
+  selectWeeks,
+  tabNameForYear,
+  toISO,
+  weekHasAmounts,
+} from "./SheetWeeks.ts"
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -179,6 +185,32 @@ async function main() {
     `Week columns to sum: ${weekCols.map((w) => toISO(w.date)).join(", ")}`,
   )
   console.log()
+
+  // A blank current week (e.g. a new year's tab not filled in yet) would set
+  // every category to the month-to-date sum without this week — for the first
+  // week of a month, $0 everywhere — and hold all money for next month. Refuse,
+  // and fail so the Actions run goes red, rather than overwrite real budgets.
+  if (!weekHasAmounts(rows, currentWeek.colIdx)) {
+    console.error(
+      `The ${toISO(currentWeek.date)} column in "${tabName}" has no amounts filled in.` +
+        `\nNothing was written to Actual. Fill in that week's budget and re-run.`,
+    )
+    process.exit(1)
+  }
+
+  // Early heads-up for next year: warn in December if its tab doesn't exist
+  // yet (shown as an annotation on the GitHub Actions run).
+  const nextYearTab = tabNameForYear(today.getUTCFullYear() + 1)
+  if (
+    !TAB_OVERRIDE &&
+    today.getUTCMonth() === 11 &&
+    !existingTabs.has(nextYearTab)
+  ) {
+    console.log(
+      `::warning::Tab "${nextYearTab}" doesn't exist yet. Create it before the first Monday of January or the sheet sync will fail.`,
+    )
+    console.log()
+  }
 
   // 3. Connect to Actual Budget and build category name → id map
   console.log("Connecting to Actual Budget...")
