@@ -1,7 +1,9 @@
 /**
  * sheet-sync: Weekly Google Sheets → Actual Budget sync
  *
- * Reads the "Budget 2026 v2" tab from Google Sheets, finds the weekly column
+ * Reads this year's "Budget <year> v2" tab from Google Sheets (falling back to
+ * last year's tab during the first days of January, while December's final
+ * week is still current — see SheetWeeks.ts), finds the weekly column
  * whose Monday-dated week contains today, and sets budgets for that column's
  * month — summing that month's weekly columns up to and including the current
  * week.  Anchoring to the week (not the calendar month) means a week that
@@ -15,6 +17,7 @@ import * as api from "@actual-app/api"
 import { google } from "googleapis"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { candidateTabNames, selectWeeks, toISO } from "./SheetWeeks.ts"
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -37,13 +40,23 @@ const ENV_PATH =
 const env = { ...loadEnv(ENV_PATH), ...process.env }
 
 const SHEET_ID = env.GOOGLE_SHEETS_ID
-const TAB_NAME = "Budget 2026 v2"
+// Optional: pin a specific tab instead of picking "Budget <year> v2" by date.
+const TAB_OVERRIDE = env.SHEET_TAB_NAME?.trim() || undefined
 const ACTUAL_SERVER = env.ACTUAL_SERVER
 const ACTUAL_PASSWORD = env.ACTUAL_PASSWORD
 const ACTUAL_SYNC_ID = env.ACTUAL_SYNC_ID
 const ACTUAL_DATA =
   env.ACTUAL_DATA ?? join(process.env.USERPROFILE ?? "~", "akahu-sync", "data")
 const DRY_RUN = process.argv.includes("--dry-run")
+// --today=YYYY-MM-DD pretends it is that NZ date (for testing year rollovers;
+// pair it with --dry-run).
+const TODAY_ARG = process.argv
+  .find((a) => a.startsWith("--today="))
+  ?.slice("--today=".length)
+if (TODAY_ARG && !/^\d{4}-\d{2}-\d{2}$/.test(TODAY_ARG)) {
+  console.error(`--today must be YYYY-MM-DD, got "${TODAY_ARG}"`)
+  process.exit(1)
+}
 
 for (const [k, v] of Object.entries({
   SHEET_ID,
@@ -76,103 +89,88 @@ function sheetsClient() {
   return google.sheets({ version: "v4", auth })
 }
 
-// ── Date helpers ──────────────────────────────────────────────────────────────
-
-function toISO(d: Date): string {
-  return d.toISOString().slice(0, 10)
-}
-
-/** Return YYYY-MM for a date, read in UTC so it doesn't shift by local timezone. */
-function monthKey(d: Date): string {
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`
-}
-
-/** Parse a header cell value into a Date if it looks like an ISO date (YYYY-MM-DD). */
-function parseISODate(v: string | null | undefined): Date | null {
-  if (!v) return null
-  const m = v.match(/^(\d{4})-(\d{2})-(\d{2})$/)
-  if (!m) return null
-  return new Date(v)
-}
-
 // ── Main ──────────────────────────────────────────────────────────────────────
+
+type Row = (string | number | null)[]
 
 async function main() {
   // Derive today in NZ time so week columns aren't excluded during the NZ
   // morning hours when GitHub Actions (UTC) is still on the previous date.
+  // Parsed as a bare YYYY-MM-DD, so it is UTC midnight of the NZ date.
   const today = new Date(
-    new Date().toLocaleDateString("en-CA", { timeZone: "Pacific/Auckland" }),
+    TODAY_ARG ??
+      new Date().toLocaleDateString("en-CA", { timeZone: "Pacific/Auckland" }),
   )
 
   console.log(`\n=== Sheet Budget Sync ===`)
-  console.log(`Date:  ${toISO(today)}`)
+  console.log(`Date:  ${toISO(today)}${TODAY_ARG ? " (from --today)" : ""}`)
   if (DRY_RUN) console.log("Mode:  DRY RUN (no changes will be written)")
   console.log()
 
-  // 1. Read spreadsheet
+  // 1. Pick the yearly tab whose week columns contain today.
+  //    Row 1 (index 0) = month name spans — ignored
+  //    Row 2 (index 1) = headers: Category | Actual ID | date1 | date2 | ...
   const sheets = sheetsClient()
-  const resp = await sheets.spreadsheets.values.get({
+  const meta = await sheets.spreadsheets.get({
     spreadsheetId: SHEET_ID,
-    range: `'${TAB_NAME}'`,
-    valueRenderOption: "UNFORMATTED_VALUE",
+    fields: "sheets.properties.title",
   })
-  const rows: (string | number | null)[][] =
-    (resp.data.values as (string | number | null)[][]) ?? []
-  if (rows.length < 3) {
-    console.error("Sheet appears empty or too small.")
-    process.exit(1)
-  }
+  const existingTabs = new Set(
+    (meta.data.sheets ?? []).map((s) => s.properties?.title ?? ""),
+  )
+  const candidates = candidateTabNames(today, TAB_OVERRIDE)
 
-  // Row 1 (index 0) = month name spans — ignored
-  // Row 2 (index 1) = headers: Category | Actual ID | date1 | date2 | ...
-  const headerRow = rows[1] ?? []
+  // Read every candidate tab that exists (at most two), then take the first
+  // — most recent year — whose header row has a week containing today.
+  const tabs = await Promise.all(
+    candidates.map(async (name) => {
+      if (!existingTabs.has(name)) return { name, rows: undefined }
+      const resp = await sheets.spreadsheets.values.get({
+        spreadsheetId: SHEET_ID,
+        range: `'${name}'`,
+        valueRenderOption: "UNFORMATTED_VALUE",
+      })
+      return { name, rows: (resp.data.values as Row[]) ?? [] }
+    }),
+  )
 
-  // Parse every week-header column into { colIdx, date }, keeping the weeks
-  // whose Monday date is on or before today. Columns may span multiple months.
-  const MS_PER_DAY = 86400000
-  type WeekCol = { colIdx: number; date: Date }
-  const pastWeeks: WeekCol[] = []
-  for (let c = 2; c < headerRow.length; c++) {
-    const raw = headerRow[c]
-    // Google returns UNFORMATTED_VALUE, so date headers come back as serial
-    // numbers; older sheets may store ISO strings.
-    let d: Date | null = null
-    if (typeof raw === "number") {
-      // Serial 0 = Dec 30 1899; 25569 = days from there to the Unix epoch.
-      // Build at UTC midnight (Math.round drops float dust) so the month/day is
-      // stable regardless of the machine's local timezone.
-      d = new Date((Math.round(raw) - 25569) * MS_PER_DAY)
-    } else if (typeof raw === "string") {
-      d = parseISODate(raw)
+  let tabName: string | undefined
+  let rows: Row[] = []
+  let selection: ReturnType<typeof selectWeeks>
+  for (const tab of tabs) {
+    if (!tab.rows) {
+      console.log(`Tab "${tab.name}": not found`)
+      continue
     }
-    if (d && d <= today) pastWeeks.push({ colIdx: c, date: d })
+    const found =
+      tab.rows.length >= 3 ? selectWeeks(tab.rows[1] ?? [], today) : undefined
+    console.log(
+      `Tab "${tab.name}": ${found ? "contains today's week" : "no week column for today"}`,
+    )
+    if (found) {
+      tabName = tab.name
+      rows = tab.rows
+      selection = found
+      break
+    }
   }
 
-  // The current week is the most recent Monday-dated column on or before today,
-  // provided today still falls inside it (Mon..Mon+6). Anchoring to the week
-  // rather than the calendar month keeps a straddling week refreshing its own
-  // month after the month rolls over (the Jun 29 week is current on Jul 1–5).
-  let latest: WeekCol | undefined
-  for (const w of pastWeeks) {
-    if (!latest || w.date > latest.date) latest = w
-  }
-  const currentWeek =
-    latest && (today.getTime() - latest.date.getTime()) / MS_PER_DAY <= 6
-      ? latest
-      : undefined
-
-  if (!currentWeek) {
-    console.log("No week column contains today's date. Nothing to sync.")
-    process.exit(0)
+  // Fail loudly (so the Actions run goes red and emails) rather than skipping:
+  // a missing or undated tab would otherwise silently stop budgeting.
+  if (!tabName || !selection) {
+    console.error(
+      `\nNo week column containing ${toISO(today)} in tab(s): ${candidates.map((n) => `"${n}"`).join(", ")}.` +
+        `\nCreate the tab (copy last year's, then set row 2 to this year's Mondays) or set SHEET_TAB_NAME.`,
+    )
+    process.exit(1)
   }
 
   // Budget is written to the month the current week's Monday belongs to, summing
   // that month's weekly columns up to and including the current week.
-  const targetMonth = monthKey(currentWeek.date)
-  const weekCols = pastWeeks.filter(
-    (w) => monthKey(w.date) === targetMonth && w.date <= currentWeek.date,
-  )
+  const { currentWeek, targetMonth, weekCols } = selection
 
+  console.log()
+  console.log(`Tab:          ${tabName}`)
   console.log(`Target month: ${targetMonth}`)
   console.log(
     `Current week: ${toISO(currentWeek.date)} (contains today ${toISO(today)})`,
